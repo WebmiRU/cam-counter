@@ -1,0 +1,351 @@
+"""Cam Counter desktop application."""
+import sys
+import threading
+from pathlib import Path
+import cv2 as cv
+import numpy as np
+from PySide6.QtCore import Qt, QTimer, Signal, QRect
+from PySide6.QtGui import QImage, QPainter, QColor
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,
+    QLabel,QPushButton,QComboBox,QSpinBox,QCheckBox,QFileDialog,QMessageBox,QInputDialog,
+    QGroupBox,QFormLayout,QPlainTextEdit,QSplitter)
+from counter import analyze, render
+
+
+class Camera:
+    """Only the worker accesses VideoCapture; latest full-size frame is retained."""
+    def __init__(self,index,size):
+        self.index, self.size = index,size
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.frame = None
+        self.error = None
+        self.thread = threading.Thread(target=self.run,daemon=True)
+        self.thread.start()
+
+    def run(self):
+        cap = cv.VideoCapture(self.index)
+        try:
+            if not cap.isOpened():
+                self.error = "Не удалось открыть камеру."
+                return
+            cap.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv.CAP_PROP_FRAME_WIDTH,self.size[0])
+            cap.set(cv.CAP_PROP_FRAME_HEIGHT,self.size[1])
+            misses = 0
+            while not self.stop_event.is_set():
+                ok,frame = cap.read()
+                if not ok or frame is None:
+                    misses += 1
+                    if misses >= 15:
+                        self.error = "Камера перестала отдавать кадры."
+                        break
+                    self.stop_event.wait(.05)
+                    continue
+                misses = 0
+                with self.lock:
+                    self.frame = frame
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            cap.release()
+
+    def latest(self):
+        with self.lock:
+            return self.frame
+
+    def stop(self):
+        self.stop_event.set()
+
+
+class Canvas(QWidget):
+    clicked = Signal(int,int,int)
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(420,300)
+        self.image = None
+        self.target = QRect()
+
+    def show_frame(self,frame):
+        rgb = cv.cvtColor(frame,cv.COLOR_BGR2RGB)
+        h,w = rgb.shape[:2]
+        self.image = QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
+        self.update()
+
+    def paintEvent(self,event):
+        p = QPainter(self)
+        p.fillRect(self.rect(),QColor("#1d232b"))
+        if self.image is None:
+            p.setPen(QColor("#c4ceda"))
+            p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,"Откройте фото или включите камеру")
+            self.target = QRect()
+            return
+        size = self.image.size().scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio)
+        self.target = QRect((self.width()-size.width())//2,(self.height()-size.height())//2,size.width(),size.height())
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.drawImage(self.target,self.image)
+
+    def mousePressEvent(self,event):
+        pt = event.position().toPoint()
+        if self.image and self.target.contains(pt):
+            x = int((pt.x()-self.target.x()) * self.image.width()/self.target.width())
+            y = int((pt.y()-self.target.y()) * self.image.height()/self.target.height())
+            self.clicked.emit(x,y,event.button().value)
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Cam Counter")
+        self.resize(1240,780)
+        self.camera = None
+        self.retired = []
+        self.image = None
+        self.result = None
+        self.points = []
+        self.canvas = Canvas()
+        self.canvas.clicked.connect(self.click_region)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.preview)
+        self.timer.start(80)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        top = QHBoxLayout()
+        layout.addLayout(top)
+        self.index = QSpinBox()
+        self.index.setRange(0,20)
+        self.index.setToolTip("Индекс устройства: 0 — первая камера")
+        self.resolution = QComboBox()
+        for w,h in [(1280,720),(1920,1080),(2560,1440),(3840,2160),(640,480)]:
+            self.resolution.addItem(f"{w} × {h}",(w,h))
+        self.resolution.setCurrentIndex(1)
+        top.addWidget(QLabel("Камера"))
+        top.addWidget(self.index)
+        top.addWidget(self.resolution)
+        self.start_button = QPushButton("Включить")
+        self.start_button.clicked.connect(self.toggle_camera)
+        top.addWidget(self.start_button)
+        self.capture_button = QPushButton("Снимок и подсчёт")
+        self.capture_button.clicked.connect(self.capture)
+        top.addWidget(self.capture_button)
+        self.open_button = QPushButton("Открыть фото…")
+        self.open_button.clicked.connect(self.open_photo)
+        top.addWidget(self.open_button)
+        top.addStretch()
+        split = QSplitter()
+        layout.addWidget(split,1)
+        split.addWidget(self.canvas)
+        controls = QWidget()
+        side = QVBoxLayout(controls)
+        split.addWidget(controls)
+        split.setSizes([950,290])
+        self.total = QLabel("—")
+        self.total.setStyleSheet("font-size: 46px; font-weight: 700; color: #278a62;")
+        side.addWidget(QLabel("Количество предметов"))
+        side.addWidget(self.total)
+        self.status = QLabel("Нет изображения")
+        self.status.setWordWrap(True)
+        side.addWidget(self.status)
+        settings = QGroupBox("Выделение предметов")
+        form = QFormLayout(settings)
+        self.threshold = QSpinBox()
+        self.threshold.setRange(0,255)
+        self.threshold.setSpecialValueText("Автоматически")
+        form.addRow("Порог фона",self.threshold)
+        self.min_area = QSpinBox()
+        self.min_area.setRange(1,10000000)
+        self.min_area.setValue(30)
+        form.addRow("Мин. площадь, px²",self.min_area)
+        self.mask = QCheckBox("Показать маску")
+        self.mask.toggled.connect(self.redraw)
+        form.addRow(self.mask)
+        side.addWidget(settings)
+        self.recount = QPushButton("Пересчитать")
+        self.recount.clicked.connect(self.process)
+        side.addWidget(self.recount)
+        self.reset = QPushButton("Автоматический эталон")
+        self.reset.clicked.connect(self.reset_reference)
+        side.addWidget(self.reset)
+        hint = QLabel("ЛКМ по отдельно лежащему предмету — добавить или убрать эталон (в том числе вид сбоку). ПКМ по группе — исправить число. Синий — эталон, жёлтый — нужна проверка.")
+        hint.setWordWrap(True)
+        side.addWidget(hint)
+        self.notes = QPlainTextEdit()
+        self.notes.setReadOnly(True)
+        side.addWidget(self.notes,1)
+        self.copy = QPushButton("Копировать количество")
+        self.copy.clicked.connect(self.copy_count)
+        side.addWidget(self.copy)
+        self.save = QPushButton("Сохранить результат…")
+        self.save.clicked.connect(self.save_result)
+        side.addWidget(self.save)
+        self.update_buttons()
+
+    def update_buttons(self):
+        live = self.camera is not None
+        ready = self.image is not None and not live
+        self.capture_button.setEnabled(live)
+        self.index.setEnabled(not live)
+        self.resolution.setEnabled(not live)
+        self.start_button.setText("Остановить" if live else "Включить")
+        self.recount.setEnabled(ready)
+        self.reset.setEnabled(ready)
+        self.copy.setEnabled(ready and self.result is not None)
+        self.save.setEnabled(ready and self.result is not None)
+
+    def stop_camera(self):
+        if self.camera:
+            self.camera.stop()
+            self.retired.append(self.camera)
+            self.camera = None
+        self.update_buttons()
+
+    def toggle_camera(self):
+        if self.camera:
+            self.capture()
+            return
+        if any(c.thread.is_alive() for c in self.retired):
+            self.status.setText("Предыдущая камера ещё освобождается. Повторите через секунду.")
+            return
+        self.image = self.result = None
+        self.points = []
+        self.camera = Camera(self.index.value(),self.resolution.currentData())
+        self.total.setText("—")
+        self.notes.clear()
+        self.status.setText("Открытие камеры…")
+        self.update_buttons()
+
+    def preview(self):
+        self.retired = [c for c in self.retired if c.thread.is_alive()]
+        if not self.camera:
+            return
+        if self.camera.error:
+            self.status.setText(self.camera.error)
+            self.stop_camera()
+            return
+        frame = self.camera.latest()
+        if frame is not None:
+            h,w = frame.shape[:2]
+            scale = min(1.,1280/max(w,h))
+            preview = cv.resize(frame,None,fx=scale,fy=scale,interpolation=cv.INTER_AREA) if scale < 1 else frame
+            self.canvas.show_frame(preview)
+            self.status.setText(f"Фактический кадр: {w} × {h}")
+
+    def capture(self):
+        if not self.camera:
+            return
+        frame = self.camera.latest()
+        if frame is None:
+            self.stop_camera()
+            self.status.setText("Кадр ещё не получен.")
+            return
+        self.stop_camera()
+        self.set_image(frame.copy())
+
+    def open_photo(self):
+        path,_ = QFileDialog.getOpenFileName(self,"Открыть фотографию","","Изображения (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            image = cv.imdecode(np.fromfile(path,dtype=np.uint8),cv.IMREAD_COLOR)
+            if image is None:
+                raise ValueError("Неподдерживаемое или повреждённое изображение")
+        except Exception as exc:
+            QMessageBox.warning(self,"Ошибка",str(exc))
+            return
+        self.stop_camera()
+        self.set_image(image)
+
+    def set_image(self,image):
+        self.image = image
+        self.points = []
+        self.process()
+
+    def process(self):
+        if self.image is None or self.camera:
+            return
+        try:
+            self.result = analyze(self.image,self.threshold.value(),self.min_area.value(),self.points)
+        except Exception as exc:
+            self.result = None
+            self.status.setText(f"Ошибка подсчёта: {exc}")
+            self.total.setText("—")
+            self.canvas.show_frame(self.image)
+            self.update_buttons()
+            return
+        self.redraw()
+        self.update_buttons()
+
+    def reset_reference(self):
+        self.points = []
+        self.process()
+
+    def click_region(self,x,y,button):
+        if self.camera or not self.result:
+            return
+        r = self.result.region_at(x,y)
+        if not r:
+            return
+        if button == Qt.MouseButton.LeftButton.value:
+            if r.touches_border:
+                return
+            if not self.points:
+                self.points = [(x,y)]
+            else:
+                index = next((i for i,p in enumerate(self.points) if self.result.region_at(*p) is r),None)
+                if index is None:
+                    self.points.append((x,y))
+                else:
+                    self.points.pop(index)
+            self.process()
+        elif button == Qt.MouseButton.RightButton.value:
+            value,ok = QInputDialog.getInt(self,"Коррекция","Число предметов в выделенной области:",r.count,0,1000000)
+            if ok:
+                r.count,r.uncertain,r.reason = value,False,"Исправлено вручную"
+                self.redraw()
+
+    def redraw(self,*_):
+        if self.camera or self.image is None or self.result is None:
+            return
+        r = self.result
+        self.canvas.show_frame(render(self.image,r,self.mask.isChecked()))
+        self.total.setText((f"≈ {r.total} шт." if r.uncertain else f"{r.total} шт.") if r.references else "—")
+        self.status.setText(f"{len(r.regions)} областей · {r.uncertain} требуют проверки · порог {r.threshold:.0f}")
+        self.notes.setPlainText("\n\n".join(r.warnings + [f"{i}: {a.count} шт. — {a.reason}" for i,a in enumerate(r.regions,1) if a.uncertain]))
+        self.update_buttons()
+
+    def copy_count(self):
+        if self.result and self.result.references:
+            QApplication.clipboard().setText(str(self.result.total))
+
+    def save_result(self):
+        if self.image is None or not self.result:
+            return
+        path,_ = QFileDialog.getSaveFileName(self,"Сохранить размеченное фото","count.png","PNG (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        try:
+            ok,data = cv.imencode(".png",render(self.image,self.result))
+            if not ok:
+                raise ValueError("Ошибка кодирования PNG")
+            Path(path).write_bytes(data.tobytes())
+        except Exception as exc:
+            QMessageBox.warning(self,"Ошибка",str(exc))
+
+    def closeEvent(self,event):
+        self.stop_camera()
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Cam Counter")
+    window = Window()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
