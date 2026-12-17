@@ -1,61 +1,69 @@
 """Cam Counter desktop application."""
 import sys
-import threading
+import time
 from pathlib import Path
 import cv2 as cv
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal, QRect
 from PySide6.QtGui import QImage, QPainter, QColor
+from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, QVideoSink, QVideoFrame
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,
     QLabel,QPushButton,QComboBox,QSpinBox,QCheckBox,QFileDialog,QMessageBox,QInputDialog,
     QGroupBox,QFormLayout,QPlainTextEdit,QSplitter)
 from counter import analyze, render
 
 
+def frame_to_bgr(frame):
+    """Convert the full camera frame, respecting QImage row padding."""
+    if frame is None or not frame.isValid():
+        return None
+    image = frame.toImage().convertToFormat(QImage.Format.Format_RGB888)
+    if image.isNull():
+        return None
+    rows = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(image.height(), image.bytesPerLine())
+    rgb = rows[:, :image.width() * 3].reshape(image.height(), image.width(), 3)
+    return cv.cvtColor(rgb, cv.COLOR_RGB2BGR)
+
+
 class Camera:
-    """Only the worker accesses VideoCapture; latest full-size frame is retained."""
-    def __init__(self,index,size):
-        self.index, self.size = index,size
-        self.lock = threading.Lock()
-        self.stop_event = threading.Event()
+    """Qt opens the exact selected device by its native identifier, not an OpenCV index."""
+    def __init__(self, device, camera_format, parent):
+        self.camera = QCamera(device, parent)
+        self.session = QMediaCaptureSession(parent)
+        self.sink = QVideoSink(parent)
         self.frame = None
         self.error = None
-        self.thread = threading.Thread(target=self.run,daemon=True)
-        self.thread.start()
+        self.started_at = time.monotonic()
+        self.last_frame_at = self.started_at
+        self.sink.videoFrameChanged.connect(self.receive)
+        self.camera.errorOccurred.connect(self.on_error)
+        self.session.setCamera(self.camera)
+        self.session.setVideoSink(self.sink)
+        if camera_format is not None:
+            self.camera.setCameraFormat(camera_format)
+        self.camera.start()
 
-    def run(self):
-        cap = cv.VideoCapture(self.index)
-        try:
-            if not cap.isOpened():
-                self.error = "Не удалось открыть камеру."
-                return
-            cap.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc(*"MJPG"))
-            cap.set(cv.CAP_PROP_FRAME_WIDTH,self.size[0])
-            cap.set(cv.CAP_PROP_FRAME_HEIGHT,self.size[1])
-            misses = 0
-            while not self.stop_event.is_set():
-                ok,frame = cap.read()
-                if not ok or frame is None:
-                    misses += 1
-                    if misses >= 15:
-                        self.error = "Камера перестала отдавать кадры."
-                        break
-                    self.stop_event.wait(.05)
-                    continue
-                misses = 0
-                with self.lock:
-                    self.frame = frame
-        except Exception as exc:
-            self.error = str(exc)
-        finally:
-            cap.release()
+    def receive(self, frame):
+        if frame.isValid():
+            self.frame = frame
+            self.last_frame_at = time.monotonic()
+
+    def on_error(self, error, message):
+        self.error = message or "Не удалось получить изображение с камеры."
 
     def latest(self):
-        with self.lock:
-            return self.frame
+        return frame_to_bgr(self.frame)
 
     def stop(self):
-        self.stop_event.set()
+        self.camera.stop()
+        self.session.setCamera(None)
+        self.session.setVideoSink(None)
+        self.sink.videoFrameChanged.disconnect(self.receive)
+        self.camera.errorOccurred.disconnect(self.on_error)
+        self.frame = None
+        self.sink.deleteLater()
+        self.session.deleteLater()
+        self.camera.deleteLater()
 
 
 class Canvas(QWidget):
@@ -99,7 +107,6 @@ class Window(QMainWindow):
         self.setWindowTitle("Cam Counter")
         self.resize(1240,780)
         self.camera = None
-        self.retired = []
         self.image = None
         self.result = None
         self.points = []
@@ -113,15 +120,18 @@ class Window(QMainWindow):
         layout = QVBoxLayout(root)
         top = QHBoxLayout()
         layout.addLayout(top)
-        self.index = QSpinBox()
-        self.index.setRange(0,20)
-        self.index.setToolTip("Индекс устройства: 0 — первая камера")
+        self.devices = QMediaDevices(self)
+        self.device_combo = QComboBox()
+        self.device_combo.setMinimumContentsLength(20)
+        self.device_combo.setToolTip("Выберите физическую или виртуальную камеру по названию")
         self.resolution = QComboBox()
-        for w,h in [(1280,720),(1920,1080),(2560,1440),(3840,2160),(640,480)]:
-            self.resolution.addItem(f"{w} × {h}",(w,h))
-        self.resolution.setCurrentIndex(1)
+        self.refresh_button = QPushButton("Обновить")
+        self.refresh_button.clicked.connect(self.refresh_devices)
+        self.device_combo.currentIndexChanged.connect(self.refresh_formats)
+        self.devices.videoInputsChanged.connect(self.devices_changed)
         top.addWidget(QLabel("Камера"))
-        top.addWidget(self.index)
+        top.addWidget(self.device_combo, 1)
+        top.addWidget(self.refresh_button)
         top.addWidget(self.resolution)
         self.start_button = QPushButton("Включить")
         self.start_button.clicked.connect(self.toggle_camera)
@@ -179,14 +189,80 @@ class Window(QMainWindow):
         self.save = QPushButton("Сохранить результат…")
         self.save.clicked.connect(self.save_result)
         side.addWidget(self.save)
+        self.refresh_devices()
+
+    def refresh_devices(self):
+        if self.camera is not None:
+            return
+        previous = self.device_combo.currentData()
+        previous_id = previous.id() if previous is not None else None
+        devices = QMediaDevices.videoInputs()
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        selected = -1
+        names = {}
+        for device in devices:
+            name = device.description() or "Камера"
+            names[name] = names.get(name, 0) + 1
+        used = {}
+        for i, device in enumerate(devices):
+            name = device.description() or "Камера"
+            used[name] = used.get(name, 0) + 1
+            label = f"{name} ({used[name]})" if names[name] > 1 else name
+            self.device_combo.addItem(label, device)
+            if device.id() == previous_id:
+                selected = i
+        if not devices:
+            self.device_combo.addItem("Камеры не найдены", None)
+        else:
+            if selected < 0:
+                selected = next((i for i, d in enumerate(devices) if d.isDefault()), 0)
+            self.device_combo.setCurrentIndex(selected)
+        self.device_combo.blockSignals(False)
+        self.refresh_formats()
         self.update_buttons()
+
+    def devices_changed(self):
+        if self.camera is not None:
+            selected = self.device_combo.currentData()
+            if selected is not None and not any(d.id() == selected.id() for d in QMediaDevices.videoInputs()):
+                self.stop_camera()
+                self.status.setText("Камера отключена.")
+        self.refresh_devices()
+
+    def refresh_formats(self, *_):
+        previous = self.resolution.currentText()
+        self.resolution.clear()
+        device = self.device_combo.currentData()
+        if device is None:
+            return
+        formats = {}
+        for fmt in device.videoFormats():
+            size = fmt.resolution()
+            key = (size.width(), size.height())
+            if min(key) <= 0:
+                continue
+            if key not in formats or fmt.maxFrameRate() > formats[key].maxFrameRate():
+                formats[key] = fmt
+        if not formats:
+            self.resolution.addItem("Автоматически", None)
+            return
+        for w, h in sorted(formats, key=lambda k: k[0]*k[1], reverse=True):
+            self.resolution.addItem(f"{w} × {h}", formats[w,h])
+        i = self.resolution.findText(previous) if previous else -1
+        if i < 0:
+            i = self.resolution.findText("1920 × 1080")
+        self.resolution.setCurrentIndex(max(0, i))
 
     def update_buttons(self):
         live = self.camera is not None
         ready = self.image is not None and not live
         self.capture_button.setEnabled(live)
-        self.index.setEnabled(not live)
-        self.resolution.setEnabled(not live)
+        available = self.device_combo.currentData() is not None
+        self.device_combo.setEnabled(not live and available)
+        self.refresh_button.setEnabled(not live)
+        self.resolution.setEnabled(not live and available)
+        self.start_button.setEnabled(live or available)
         self.start_button.setText("Остановить" if live else "Включить")
         self.recount.setEnabled(ready)
         self.reset.setEnabled(ready)
@@ -196,7 +272,6 @@ class Window(QMainWindow):
     def stop_camera(self):
         if self.camera:
             self.camera.stop()
-            self.retired.append(self.camera)
             self.camera = None
         self.update_buttons()
 
@@ -204,24 +279,32 @@ class Window(QMainWindow):
         if self.camera:
             self.capture()
             return
-        if any(c.thread.is_alive() for c in self.retired):
-            self.status.setText("Предыдущая камера ещё освобождается. Повторите через секунду.")
+        device = self.device_combo.currentData()
+        if device is None:
             return
         self.image = self.result = None
         self.points = []
-        self.camera = Camera(self.index.value(),self.resolution.currentData())
+        try:
+            self.camera = Camera(device, self.resolution.currentData(), self)
+        except Exception as exc:
+            self.status.setText(f"Ошибка открытия камеры: {exc}")
+            self.update_buttons()
+            return
         self.total.setText("—")
         self.notes.clear()
         self.status.setText("Открытие камеры…")
         self.update_buttons()
 
     def preview(self):
-        self.retired = [c for c in self.retired if c.thread.is_alive()]
         if not self.camera:
             return
         if self.camera.error:
             self.status.setText(self.camera.error)
             self.stop_camera()
+            return
+        if time.monotonic() - self.camera.last_frame_at > 10:
+            self.stop_camera()
+            self.status.setText("Камера не выдаёт кадры. Проверьте подключение и разрешения Windows.")
             return
         frame = self.camera.latest()
         if frame is not None:
