@@ -64,6 +64,47 @@ class CounterTest(unittest.TestCase):
             cv.circle(image,(x,100),20,(220,220,220),-1)
         self.assertEqual(analyze(image).total,3)
 
+    def test_center_roi_ignores_foreign_edges_and_speck(self):
+        image = blank()
+        cv.rectangle(image,(0,0),(75,399),(0,0,0),-1)
+        cv.rectangle(image,(580,0),(649,399),(30,30,30),-1)
+        cv.circle(image,(140,130),5,(0,0,0),-1)
+        for x in (260,370):
+            cv.circle(image,(x,200),25,(25,25,25),-1)
+        result = analyze(image,roi_percent=70)
+        self.assertEqual(result.total,2)
+        self.assertEqual(len(result.regions),2)
+        self.assertIsNone(result.region_at(20,200))
+        self.assertIsNotNone(result.region_at(260,200))
+
+    def test_gradient_background(self):
+        gradient = np.linspace(105,245,650,dtype=np.uint8)
+        image = np.repeat(np.tile(gradient,(400,1))[:,:,None],3,axis=2)
+        for x in (220,380):
+            cv.circle(image,(x,200),25,(20,20,20),-1)
+        result = analyze(image,roi_percent=70)
+        self.assertEqual(result.total,2)
+        self.assertEqual(len(result.regions),2)
+
+    def test_roi_boundary_does_not_count_cut_object(self):
+        image=blank()
+        cv.circle(image,(300,200),25,(0,0,0),-1)
+        cv.circle(image,(98,200),23,(0,0,0),-1)
+        result=analyze(image,roi_percent=70)
+        self.assertEqual(result.total,1)
+        self.assertTrue(any(r.touches_border and r.count==0 for r in result.regions))
+
+    def test_joined_pair_is_only_an_estimate_without_reference(self):
+        image=blank()
+        cv.circle(image,(300,200),30,(0,0,0),-1)
+        cv.circle(image,(358,200),30,(0,0,0),-1)
+        result=analyze(image,roi_percent=70)
+        self.assertTrue(result.has_estimate)
+        self.assertEqual(result.total,2)
+        self.assertTrue(result.estimated_without_reference)
+        self.assertEqual(result.references,[])
+        self.assertEqual(result.uncertain,1)
+
 
 if __name__ == "__main__":
     unittest.main()

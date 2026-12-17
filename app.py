@@ -10,7 +10,7 @@ from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, Q
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,
     QLabel,QPushButton,QComboBox,QSpinBox,QCheckBox,QFileDialog,QMessageBox,QInputDialog,
     QGroupBox,QFormLayout,QPlainTextEdit,QSplitter)
-from counter import analyze, render
+from counter import analyze, render, central_roi, draw_work_area
 
 
 def frame_to_bgr(frame):
@@ -159,6 +159,15 @@ class Window(QMainWindow):
         side.addWidget(self.status)
         settings = QGroupBox("Выделение предметов")
         form = QFormLayout(settings)
+        self.roi_percent = QSpinBox()
+        self.roi_percent.setRange(10,100)
+        self.roi_percent.setValue(70)
+        self.roi_percent.setSingleStep(5)
+        self.roi_percent.setSuffix(" %")
+        self.roi_percent.setKeyboardTracking(False)
+        self.roi_percent.setToolTip("Считать только внутри центральной рамки; 100% — весь кадр")
+        self.roi_percent.valueChanged.connect(self.work_area_changed)
+        form.addRow("Рабочая область",self.roi_percent)
         self.threshold = QSpinBox()
         self.threshold.setRange(0,255)
         self.threshold.setSpecialValueText("Автоматически")
@@ -311,6 +320,7 @@ class Window(QMainWindow):
             h,w = frame.shape[:2]
             scale = min(1.,1280/max(w,h))
             preview = cv.resize(frame,None,fx=scale,fy=scale,interpolation=cv.INTER_AREA) if scale < 1 else frame
+            preview = draw_work_area(preview.copy(),central_roi(preview.shape,self.roi_percent.value()))
             self.canvas.show_frame(preview)
             self.status.setText(f"Фактический кадр: {w} × {h}")
 
@@ -344,11 +354,15 @@ class Window(QMainWindow):
         self.points = []
         self.process()
 
+    def work_area_changed(self,*_):
+        if self.image is not None and not self.camera:
+            self.process()
+
     def process(self):
         if self.image is None or self.camera:
             return
         try:
-            self.result = analyze(self.image,self.threshold.value(),self.min_area.value(),self.points)
+            self.result = analyze(self.image,self.threshold.value(),self.min_area.value(),self.points,self.roi_percent.value())
         except Exception as exc:
             self.result = None
             self.status.setText(f"Ошибка подсчёта: {exc}")
@@ -392,13 +406,13 @@ class Window(QMainWindow):
             return
         r = self.result
         self.canvas.show_frame(render(self.image,r,self.mask.isChecked()))
-        self.total.setText((f"≈ {r.total} шт." if r.uncertain else f"{r.total} шт.") if r.references else "—")
+        self.total.setText((f"≈ {r.total} шт." if r.uncertain else f"{r.total} шт.") if r.has_estimate else "—")
         self.status.setText(f"{len(r.regions)} областей · {r.uncertain} требуют проверки · порог {r.threshold:.0f}")
         self.notes.setPlainText("\n\n".join(r.warnings + [f"{i}: {a.count} шт. — {a.reason}" for i,a in enumerate(r.regions,1) if a.uncertain]))
         self.update_buttons()
 
     def copy_count(self):
-        if self.result and self.result.references:
+        if self.result and self.result.has_estimate:
             QApplication.clipboard().setText(str(self.result.total))
 
     def save_result(self):
